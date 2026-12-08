@@ -1,0 +1,40 @@
+# MEDICAL VQA DATASETS (subset of tasks.yaml; configs copied unchanged)
+# Excludes the text-only `llm` group and mimic_cxr_report_generation (report generation, not VQA).
+# Usage: python eval.py --config vqa_tasks.yaml --tasks all ...   (or --tasks vlm, or individual task names)
+vlm:
+  slake_vqa:
+    path: BoKelvin/SLAKE
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: []
+
+  rad_vqa:
+    path: flaviagiammarino/vqa-rad
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: []
+
+  path_vqa:
+    path: flaviagiammarino/path-vqa
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: []
+
+  pmc_vqa:
+    path: sahalshajim/medix-eval-sets
+    name: pmc_vqa
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: choices
+
+  pmc_vqa_hard:
+    path: sahalshajim/medix-eval-sets
+    name: pmc_vqa_hard
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: []

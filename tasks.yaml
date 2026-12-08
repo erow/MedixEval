@@ -92,6 +92,42 @@ llm:
       - no
       - maybe
 
+# Matched medical benchmark subset. Explicitly select --tasks medical;
+# the general --tasks all selector retains its original task set.
+medical:
+  medbench_vqa_rad:
+    path: flaviagiammarino/vqa-rad
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: []
+    expected_count: 451
+
+  medbench_path_vqa:
+    path: flaviagiammarino/path-vqa
+    split: test
+    question_column: question
+    answer_column: answer
+    choices_column: []
+    expected_count: 6719
+
+  medbench_mmlu_clinical:
+    path: hails/mmlu_no_train
+    name: clinical_knowledge
+    split: test
+    question_column: question
+    answer_id: answer
+    choices_column: choices
+    expected_count: 265
+
+  medbench_medqa:
+    path: GBaker/MedQA-USMLE-4-options-hf
+    split: test
+    question_column: [sent1, sent2]
+    answer_id: label
+    choices_column: [ending0, ending1, ending2, ending3]
+    expected_count: 1273
+
 # MEDICAL VLM DATASETS
 vlm:
   slake_vqa:

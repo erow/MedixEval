@@ -7,5 +7,6 @@ pandas
 filelock
 psutil
 Pillow
+sentence-transformers
 google-genai
 pydash

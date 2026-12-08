@@ -1,5 +1,8 @@
 import argparse
 import sys
+import hashlib
+from pathlib import Path
+import re
 from functools import partial
 from tqdm import tqdm
 import yaml
@@ -7,6 +10,7 @@ import os
 import concurrent.futures
 import pandas as pd
 from utils import *
+from medical_scoring import embedding_score, extract_answer, rule_score, selected_system_prompt
 
 
 def str2bool(value):
@@ -71,6 +75,47 @@ def run_until_complete(name, samples, out_file, worker_func, num_workers, max_re
     return True
 
 
+def save_judgment(sample, path, evaluation, method, model=None):
+    result = dict(sample)
+    result['evaluation'] = evaluation
+    result['judge'] = {'method': method, 'model': model}
+    with FileLock(path + '.lock'):
+        with open(path, 'a') as stream:
+            stream.write(json.dumps(result, ensure_ascii=False) + '\n')
+    return result
+
+
+def rule_judgment(sample, path):
+    return save_judgment(sample, path, rule_score(sample), 'rule', 'medical-benchmarks-direct-answer-v3')
+
+
+def embedding_judgments(samples, path, model_name, threshold, batch_size):
+    """Load one medical encoder and score pending answers in batches."""
+    from sentence_transformers import SentenceTransformer
+    import numpy as np
+
+    repair_jsonl(path)
+    pending = [sample for sample in samples if sample['id'] not in load_completed_ids(path)]
+    if not pending:
+        return
+    model = SentenceTransformer(model_name, local_files_only=True)
+    for start in tqdm(range(0, len(pending), batch_size), desc='Medical embeddings'):
+        batch = pending[start:start + batch_size]
+        pairs = []
+        for sample in batch:
+            prediction = extract_answer(sample.get('response'))
+            if sample.get('answer_label') and sample.get('choices'):
+                label = re.fullmatch(r'(?:option\s+)?\(?([A-D])\)?[.\s]*', prediction, re.I)
+                if label:
+                    prediction = sample['choices']['ABCD'.index(label.group(1).upper())]
+            pairs.append((prediction, sample['answer']))
+        flat = [text for pair in pairs for text in pair]
+        vectors = model.encode(flat, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False)
+        for i, sample in enumerate(batch):
+            similarity = float(np.dot(vectors[2*i], vectors[2*i+1])) if pairs[i][0] else 0.0
+            save_judgment(sample, path, embedding_score(sample, similarity, threshold), 'embedding', model_name)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Evaluate models on medical datasets')
     parser.add_argument('--tasks', nargs='+', required=True, help='List of tasks/datasets to evaluate on')
@@ -98,14 +143,36 @@ def main():
                         help='Max tokens per judge call (raise this for judges that think before answering)')
     parser.add_argument('--max_retries', type=int, default=3,
                         help='Passes over failed samples before giving up (re-running the command resumes)')
+    parser.add_argument('--system_prompt_mode', choices=('no', 'pv', 'direct'), default='no',
+                        help='Generation system prompt: no (default), PV visual reasoning, or direct answer')
+    parser.add_argument('--direct_prompt', action='store_true',
+                        help='Compatibility alias for --system_prompt_mode direct')
+    parser.add_argument('--judges', nargs='+', choices=('llm', 'embedding', 'rule'), default=['llm'],
+                        help='Independent judgments to evaluate and report (default: llm)')
+    parser.add_argument('--embedding_model', default='abhinand/MedEmbed-large-v0.1')
+    parser.add_argument('--embedding_threshold', type=float, default=0.8)
+    parser.add_argument('--embedding_batch_size', type=int, default=64)
     args = parser.parse_args()
+    if args.direct_prompt:
+        if args.system_prompt_mode not in ('no', 'direct'):
+            parser.error('--direct_prompt conflicts with --system_prompt_mode pv')
+        args.system_prompt_mode = 'direct'
+    if not 0 <= args.embedding_threshold <= 1 or args.embedding_batch_size < 1:
+        parser.error('embedding threshold must be in [0, 1] and batch size must be positive')
+    args.judges = list(dict.fromkeys(args.judges))
+    legacy_prompt = os.getenv('SYSTEM_PROMPT')
+    if args.system_prompt_mode != 'no' and legacy_prompt:
+        parser.error('SYSTEM_PROMPT conflicts with a named system prompt; unset it or use the default mode')
+    effective_prompt = selected_system_prompt(args.system_prompt_mode, legacy_prompt)
+    os.environ['MEDIX_SYSTEM_PROMPT_MODE'] = args.system_prompt_mode
 
-    # Validate judge server / API key upfront
-    try:
-        judge_url, _ = resolve_judge_server(args.judge_server, args.judge_api_key)
-    except (AssertionError, ValueError) as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+    judge_url = None
+    if args.evaluate and 'llm' in args.judges:
+        try:
+            judge_url, _ = resolve_judge_server(args.judge_server, args.judge_api_key)
+        except (AssertionError, ValueError) as e:
+            print(f"Error: {e}")
+            sys.exit(1)
 
     # Load dataset configurations from YAML file
     try:
@@ -124,8 +191,11 @@ def main():
     datasets_to_load = []
     configs_to_load = {}
     all_tasks = []
+    default_all_tasks = []
     for cat in dataset_configs.keys():
         all_tasks += list(dataset_configs[cat].keys())
+        if cat != 'medical':
+            default_all_tasks += list(dataset_configs[cat].keys())
         for task in dataset_configs[cat]:
             configs_to_load[task] = dataset_configs[cat][task]
 
@@ -133,7 +203,7 @@ def main():
         if task in all_tasks:
             datasets_to_load.append(task)
         elif task == "all":
-            datasets_to_load += all_tasks
+            datasets_to_load += default_all_tasks
             break
         elif task in dataset_configs:
             datasets_to_load += list(dataset_configs[task].keys())
@@ -153,6 +223,30 @@ def main():
     os.makedirs(os.path.join(args.output_dir, model_name_underscored), exist_ok=True)
     output_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}.jsonl")
     eval_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}_eval.jsonl")
+    judge_files = {'llm': eval_file, **{
+        method: os.path.join(args.output_dir, model_name_underscored,
+                             f"{model_name_underscored}_eval_{method}.jsonl") for method in ('embedding', 'rule')}}
+    settings_file = os.path.join(args.output_dir, model_name_underscored, 'judgment_settings.json')
+    settings = {'model': model_name, 'tasks': datasets_to_load,
+                'system_prompt_mode': args.system_prompt_mode,
+                'system_prompt': effective_prompt,
+                'config_sha256': hashlib.sha256(Path(args.config).read_bytes()).hexdigest(),
+                'max_tokens': int(os.getenv('MEDIX_MAX_TOKENS', '2048')),
+                'embedding_model': args.embedding_model, 'embedding_threshold': args.embedding_threshold}
+    if os.path.exists(settings_file):
+        with open(settings_file) as stream:
+            previous = json.load(stream)
+        if 'system_prompt_mode' not in previous and 'direct_prompt' in previous:
+            previous['system_prompt_mode'] = 'direct' if previous['direct_prompt'] else 'no'
+            if previous['direct_prompt']:
+                previous['system_prompt'] = selected_system_prompt('direct')
+        if any(previous.get(key) != value for key, value in settings.items()):
+            parser.error(f'run settings differ from {settings_file}; use a new --run_name')
+    elif args.generate or args.evaluate:
+        if args.system_prompt_mode != 'no' and os.path.exists(output_file):
+            parser.error('named-prompt generation cannot resume a run without judgment_settings.json')
+        with open(settings_file, 'w') as stream:
+            json.dump(settings, stream, indent=2)
 
     print(f"Model: {model_name}")
     print(f"Selected datasets: {datasets_to_load}")
@@ -182,7 +276,7 @@ def main():
                 kill_server_process(server)
 
     # --- Phase 2: Evaluate responses with LLM judge ---
-    if args.evaluate:
+    if args.evaluate and 'llm' in args.judges:
         servers = []
         try:
             eval_model = args.eval_model
@@ -211,70 +305,96 @@ def main():
             for server in servers:
                 kill_server_process(server)
 
+    if args.evaluate and ('rule' in args.judges or 'embedding' in args.judges):
+        repair_jsonl(output_file)
+        all_responses = [r for r in load_jsonl(output_file) if task_of(r['id']) in selected]
+        if 'rule' in args.judges:
+            path = judge_files['rule']
+            ok &= run_until_complete('rule-scored', all_responses, path,
+                                     partial(rule_judgment, path=path), args.num_workers, args.max_retries)
+        if 'embedding' in args.judges:
+            try:
+                embedding_judgments(all_responses, judge_files['embedding'], args.embedding_model,
+                                    args.embedding_threshold, args.embedding_batch_size)
+            except Exception as error:
+                print(f'Embedding judgment failed: {type(error).__name__}: {error}')
+                ok = False
+
     # --- Phase 3: Aggregate scores ---
     if args.score:
         print("\nAggregating results...")
-        repair_jsonl(eval_file)
-        eval_results = [r for r in load_jsonl(eval_file) if task_of(r["id"]) in selected]
+        for method in args.judges:
+            if method == 'llm':
+                repair_jsonl(eval_file)
+            elif os.path.exists(judge_files[method]):
+                repair_jsonl(judge_files[method])
+        eval_results = {method: [r for r in load_jsonl(judge_files[method]) if task_of(r['id']) in selected]
+                        for method in args.judges}
         scores = {}
         counts = {}
 
         # Initialize score accumulators per task
-        for task in datasets_to_load:
-            if 'mimic' in task:
-                scores[task] = {'score_obtained': 0, 'score_total': 0}
-            else:
-                scores[task] = {'correct': 0, 'incorrect': 0}
-            counts[task] = 0
+        for method in args.judges:
+            for task in datasets_to_load:
+                scores[(method, task)] = []
+                counts[(method, task)] = 0
 
         # Accumulate scores from eval results
-        for result in eval_results:
-            task = task_of(result["id"])
-            score = result["evaluation"]['score']
-            counts[task] += 1
-            if 'mimic' in task:
-                scores[task]['score_obtained'] += float(score)
-                scores[task]['score_total'] += 5  # max score per sample
-            else:
-                if int(score):
-                    scores[task]['correct'] += 1
-                else:
-                    scores[task]['incorrect'] += 1
+        for method, results in eval_results.items():
+            for result in results:
+                task = task_of(result['id'])
+                scores[(method, task)].append(float(result['evaluation']['score']))
+                counts[(method, task)] += 1
+        for task in datasets_to_load:
+            expected = configs_to_load[task].get('expected_count')
+            if expected is not None:
+                for method in args.judges:
+                    if counts[(method, task)] != expected:
+                        print(f'Incomplete {method} judgments for {task}: {counts[(method, task)]}/{expected}')
+                        ok = False
+        if not ok and any(configs_to_load[task].get('expected_count') for task in datasets_to_load):
+            sys.exit(1)
 
         # Compute final accuracy per task (tasks with no evaluated samples are skipped)
-        for task in datasets_to_load:
-            if counts[task] == 0:
-                print(f"Warning: no evaluated samples for '{task}', skipping it.")
-                del scores[task]
-            elif 'mimic' in task:
-                scores[task] = scores[task]['score_obtained'] / scores[task]['score_total']
-            else:
-                scores[task] = scores[task]['correct'] / (scores[task]['correct'] + scores[task]['incorrect'])
+        for method in args.judges:
+            for task in datasets_to_load:
+                key = (method, task)
+                if not scores[key]:
+                    print(f"Warning: no {method} judgments for '{task}', skipping it.")
+                    del scores[key]
+                else:
+                    divisor = 5 if method == 'llm' and 'mimic' in task else 1
+                    scores[key] = sum(scores[key]) / len(scores[key]) / divisor
 
         if not scores:
             print("No evaluation results to score.")
+            if any(configs_to_load[task].get('expected_count') for task in datasets_to_load):
+                sys.exit(1)
             return
 
         # Build results table
         score_file = os.path.join(args.output_dir, model_name_underscored, f"{model_name_underscored}_score.txt")
-        data = {'Task': list(scores.keys()), 'N': [counts[t] for t in scores], 'Accuracy': list(scores.values())}
+        data = {'Judge': [key[0] for key in scores], 'Task': [key[1] for key in scores],
+                'N': [counts[key] for key in scores], 'Accuracy': list(scores.values())}
         df = pd.DataFrame(data)
         df['Accuracy (%)'] = df['Accuracy'].apply(lambda x: f"{x*100:.2f}%")
 
-        if len(scores) > 1:
-            avg_score = sum(scores.values()) / len(scores)
-            summary_row = pd.DataFrame({'Task': ['Overall'],
-                                        'N': [sum(counts[t] for t in scores)],
-                                        'Accuracy': [avg_score],
-                                        'Accuracy (%)': [f"{avg_score*100:.2f}%"]})
-            df = pd.concat([df, summary_row], ignore_index=True)
+        for method in args.judges:
+            values = [value for key, value in scores.items() if key[0] == method]
+            if len(values) > 1:
+                avg_score = sum(values) / len(values)
+                summary_row = pd.DataFrame({'Judge': [method], 'Task': ['Overall'],
+                                            'N': [sum(counts[key] for key in scores if key[0] == method)],
+                                            'Accuracy': [avg_score],
+                                            'Accuracy (%)': [f"{avg_score*100:.2f}%"]})
+                df = pd.concat([df, summary_row], ignore_index=True)
 
         # Token usage totals (records written before usage logging have none)
         gen_usage = sum_usage(r.get("usage") for r in load_jsonl(output_file) if task_of(r["id"]) in selected)
-        judge_usage = sum_usage(r.get("judge", {}).get("usage") for r in eval_results)
+        judge_usage = sum_usage(r.get("judge", {}).get("usage") for r in eval_results.get('llm', []))
 
         print("\nEvaluation Results:")
-        print(df[['Task', 'N', 'Accuracy', 'Accuracy (%)']])
+        print(df[['Judge', 'Task', 'N', 'Accuracy', 'Accuracy (%)']])
         print(f"\nGeneration usage: {gen_usage}")
         print(f"Judge usage: {judge_usage}")
 

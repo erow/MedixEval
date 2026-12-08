@@ -13,6 +13,7 @@ import psutil
 import os
 import shlex
 from PIL import Image
+from medical_scoring import selected_system_prompt
 
 # vLLM server settings, overridable from the environment (e.g. by a Slurm launcher)
 MEDIX_VLLM_PORT = int(os.getenv("MEDIX_VLLM_PORT", "8005"))
@@ -113,7 +114,13 @@ def load_dataset_with_params(params, dataset_name):
                 sample["image"] = Image.open(image_path).convert("RGB")
 
         # Build question and answer from dataset config columns
-        if isinstance(params.get('question_column'), list):
+        if dataset_name.startswith('medbench_') and isinstance(params.get('question_column'), list):
+            question = "\n".join(str(sample.get(key) or "").strip() for key in params['question_column']).strip()
+            choices = [sample.get(key) for key in params['choices_column']]
+            question += "\n\n" + "\n".join(f"{option_keys[i]}: {choice}" for i, choice in enumerate(choices))
+            answer_index = int(sample[params['answer_id']])
+            answer = choices[answer_index]
+        elif isinstance(params.get('question_column'), list):
             question = ""
             for question_column in params.get('question_column'):
                 question += f"{question_column.lower().capitalize()}:\n{sample.get(question_column)[0] if isinstance(sample.get(question_column),list) else sample.get(question_column)}\n\n"
@@ -161,9 +168,14 @@ def load_dataset_with_params(params, dataset_name):
             "question": question.strip(),
             "answer": answer.strip(),
             "answer_idx": sample.get("answer_idx") if "answer_idx" in sample else None,
+            "answer_label": option_keys[int(sample[params['answer_id']])] if dataset_name.startswith('medbench_')
+                            and 'answer_id' in params else None,
+            "choices": choices if dataset_name.startswith('medbench_') else None,
         }
         ds_tmp.append(sample_updated)
         c+=1
+    if params.get('expected_count') is not None and len(ds_tmp) != params['expected_count']:
+        raise ValueError(f"{dataset_name}: expected {params['expected_count']} records, got {len(ds_tmp)}")
     return ds_tmp
 
 
@@ -184,19 +196,24 @@ def generate(sample, model_name):
         api_key="DUMMY_KEY",
     )
 
-    messages = [{"role": "system", "content": [{"type": "text", "text": os.getenv("SYSTEM_PROMPT")}]}] if os.getenv("SYSTEM_PROMPT", None) is not None else []
+    prompt_mode = os.getenv('MEDIX_SYSTEM_PROMPT_MODE', 'no')
+    system = selected_system_prompt(prompt_mode, os.getenv('SYSTEM_PROMPT'))
+    messages = [{"role": "system", "content": [{"type": "text", "text": system}]}] if system is not None else []
 
     # Optionally force chain-of-thought by appending <think> token
-    text = question + " <think>" if int(os.getenv("FORCE_THINK", "0")) else question
+    text = question + " <think>" if int(os.getenv("FORCE_THINK", "0")) and prompt_mode != 'direct' else question
 
     if image is not None:
+        image_buffer = io.BytesIO()
+        image.save(image_buffer, format='JPEG')
+        image_url = 'data:image/jpeg;base64,' + base64.b64encode(image_buffer.getvalue()).decode()
         messages.append({
             "role": "user",
             "content": [
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": f"data:image/jpeg;base64,{base64.b64encode(io.BytesIO(image.save(buf := io.BytesIO(), format='JPEG') or buf.getvalue()).getvalue()).decode()}"
+                        "url": image_url
                     }
                 },
                 {"type": "text", "text": text}
@@ -215,7 +232,7 @@ def generate(sample, model_name):
     completion = client.chat.completions.create(
         model=model_name,
         messages=messages,
-        max_tokens=2048,
+        max_tokens=int(os.getenv("MEDIX_MAX_TOKENS", "2048")),
         temperature=0.0,
         top_p=1.0,
         timeout=180,
@@ -448,6 +465,8 @@ def process_sample(sample, output_file, model_name):
         "answer": sample["answer"],
         "response": gen["response"],
         "answer_idx": sample.get("answer_idx"),
+        "answer_label": sample.get("answer_label"),
+        "choices": sample.get("choices"),
         "reasoning": gen["reasoning"],
         "finish_reason": gen["finish_reason"],
         "usage": gen["usage"],

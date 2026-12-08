@@ -100,9 +100,48 @@ python eval.py \
     --score true
 ```
 
+## Medical benchmarks with independent judgments
+
+Select `--tasks medical` for the test splits of VQA-RAD (451),
+PathVQA (6,719), MMLU Clinical Knowledge (265), and four-option MedQA (1,273).
+This group is excluded from `--tasks all` to preserve existing runs.
+
+```bash
+python eval.py --config tasks.yaml --tasks medical \
+  --model MODEL --run_name model_direct --system_prompt_mode direct \
+  --generate --evaluate --score --judges llm embedding rule \
+  --embedding_model abhinand/MedEmbed-large-v0.1 --embedding_threshold 0.8
+```
+
+`--system_prompt_mode` accepts `no` (default, no system instruction), `pv`
+(the MedVLM vision → think → answer instruction), or `direct` (the medical
+answer-only instruction). All three modes use a default output cap of 2,048
+tokens. `--direct_prompt` remains an alias for `direct`.
+The `direct` instruction allows at most 97 words for free-text answers. Across
+the complete `MBZUAI/medix-rl-data` snapshot (51,335 train and 2,451 test
+records), the longest answer after its modality tag is 87 whitespace-delimited
+words; the prompt adds a 10-word allowance.
+The legacy `SYSTEM_PROMPT` environment variable still accepts custom prompt
+text when the selected mode is `no`.
+Use a new run name for each prompt or model. Settings are recorded to prevent
+resuming with a different configuration.
+
+Each judgment has its own result file and score column. `llm` is the existing
+three-round Qwen3-14B majority judge. `embedding` uses MedEmbed cosine similarity
+with a configurable threshold (default 0.8). `rule` accepts an explicit MCQ
+option letter or normalized VQA exact match and records token F1 separately.
+
+The embedding option requires `sentence-transformers` and a cached encoder.
+Similarity is a semantic proxy, not clinical adjudication. MedixEval's chat
+rendering and JPEG transport differ from historical Medical benchmarks runs, so
+scores from those runs are not directly comparable.
+
+The MedVLM launcher accepts `TASKS=medical SYSTEM_PROMPT_MODE=direct
+JUDGES="llm embedding rule"` with a new run name.
+
 ## Task Selection
 
-Tasks are defined in `tasks.yaml` under two categories: `llm` and `vlm`.
+Tasks are defined in `tasks.yaml` under `llm`, `vlm`, and `medical`.
 
 | Selector | Description |
 |---|---|
